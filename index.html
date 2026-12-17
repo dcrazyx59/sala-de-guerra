@@ -1,0 +1,376 @@
+<!doctype html>
+<html lang="es">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <title>Sala de Guerra</title>
+    <!--
+      The players' app: the one page of the war room that lives on the internet.
+
+      A phone's browser installs a page only from a secure address, and only an
+      installed page stays in full screen when the phone sleeps and wakes. The
+      war room itself is plain http on the house wifi and cannot be either. So
+      this page is the part that is installed, and it holds nothing: it shows
+      the master's computer in a frame (Chrome lets a secure page reach the
+      house network once the guest has said yes to it) and remembers where that
+      computer was. The QR on the television brings a phone here with the
+      computer's address after the «#». A browser that will not frame it - an
+      iPhone, a guest who said no - is sent on to the plain address, as before.
+
+      Nothing of a campaign is ever here, and nothing is asked of anybody but
+      the war room on their own wifi. See `src/platform/phoneApp.ts`.
+    -->
+    <link rel="manifest" href="manifest.webmanifest" />
+    <link rel="icon" href="icons/icon-192.png" />
+    <link rel="apple-touch-icon" href="icons/apple-touch-icon.png" />
+    <meta name="theme-color" content="#080e1a" />
+    <style>
+      html,
+      body {
+        height: 100%;
+        margin: 0;
+        background: #080e1a;
+        color: #d9dfec;
+        font: 16px/1.4 system-ui, "Segoe UI", Roboto, sans-serif;
+        overflow: hidden;
+        -webkit-tap-highlight-color: transparent;
+      }
+      body {
+        display: flex;
+        flex-direction: column;
+      }
+      [hidden] {
+        display: none !important;
+      }
+      iframe {
+        flex: 1;
+        min-height: 0;
+        width: 100%;
+        border: 0;
+        display: block;
+        background: #080e1a;
+      }
+      /* Over the frame until the war room's own page has said it is up. */
+      #wait {
+        position: fixed;
+        inset: 0;
+        z-index: 2;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        gap: 18px;
+        padding: 24px;
+        background: #080e1a;
+        text-align: center;
+      }
+      #wait img {
+        width: 72px;
+        height: 72px;
+        border-radius: 16px;
+        opacity: 0.9;
+      }
+      #say {
+        margin: 0;
+        max-width: 22em;
+        font-size: 17px;
+      }
+      #plain {
+        position: absolute;
+        bottom: calc(22px + env(safe-area-inset-bottom, 0px));
+        color: #8d98b3;
+        font-size: 14px;
+      }
+      button {
+        font: inherit;
+        color: inherit;
+        border: 1px solid #3a4763;
+        border-radius: 8px;
+        background: #16203a;
+        padding: 9px 18px;
+        min-height: 40px;
+      }
+      button.go {
+        border-color: #c9a24b;
+        background: #c9a24b;
+        color: #10141f;
+        font-weight: 600;
+      }
+      /* In the page's own flow, above the frame: nothing of the table is ever under it. */
+      #bar {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        padding: 8px 8px 8px 14px;
+        border-bottom: 1px solid #232c44;
+        background: #0d1528;
+        font-size: 14px;
+      }
+      #bar span {
+        flex: 1;
+        min-width: 0;
+      }
+      #bar button {
+        padding: 6px 14px;
+        min-height: 36px;
+      }
+      #later {
+        border-color: transparent;
+        background: none;
+        color: #8d98b3;
+        padding: 6px 10px;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="bar" hidden>
+      <span id="barsay">Instálala y se queda a pantalla completa.</span>
+      <button id="install" class="go">Instalar</button>
+      <button id="later" aria-label="Ahora no">✕</button>
+    </div>
+    <div id="wait">
+      <img src="icons/icon-192.png" alt="" />
+      <p id="say">Buscando la mesa…</p>
+      <button id="again" class="go" hidden>Entrar</button>
+      <a id="plain" hidden>Abrir en el navegador</a>
+    </div>
+    <script>
+      (() => {
+        "use strict";
+
+        /** Where the master's computer was last found, kept for the day the app is opened from its icon. */
+        const KEY = "sala:mesa";
+        /**
+         * An address on a house network and its port, and nothing else: this page
+         * frames what comes after the «#», so it must never be led anywhere but
+         * to a computer on the guest's own wifi. The same words as `HOME` in
+         * `src/platform/phoneApp.ts`, which writes the link (a test holds the two together).
+         */
+        const HOME = /^(?:10\.\d{1,3}|192\.168|172\.(?:1[6-9]|2\d|3[01]))\.\d{1,3}\.\d{1,3}:\d{4,5}$/;
+        /** How long an allowed knock may go unanswered, and the page take to come up, before it is said. */
+        const KNOCK_MS = 5000;
+        const UP_MS = 8000;
+        /** Between one try and the next while nobody answers. */
+        const AGAIN_MS = 3000;
+        /** A refusal quicker than this was no guest's: nobody reads a question that fast. */
+        const ASKED_MS = 400;
+
+        const $ = (id) => document.getElementById(id);
+        const wait = $("wait");
+        const say = $("say");
+        const again = $("again");
+        const plain = $("plain");
+        const bar = $("bar");
+
+        /** Opened from its icon: already in full screen, with nothing left to install. */
+        const installed = matchMedia("(display-mode: fullscreen), (display-mode: standalone)").matches;
+
+        const kept = () => {
+          try {
+            return localStorage.getItem(KEY) || "";
+          } catch {
+            return "";
+          }
+        };
+        const linked = () => {
+          let said = "";
+          try {
+            said = decodeURIComponent(location.hash.slice(1));
+          } catch {
+            // A «#» nobody could read: the same as none.
+          }
+          return HOME.test(said) ? said : "";
+        };
+
+        let mesa = linked() || (HOME.test(kept()) ? kept() : "");
+        if (linked()) {
+          try {
+            localStorage.setItem(KEY, mesa);
+          } catch {
+            // A private tab keeps nothing; the link still carries it this once.
+          }
+        }
+
+        let frame = null;
+        /** The war room's page has said it is up inside the frame. */
+        let inside = false;
+        /** Each new try outdates the ones before it. */
+        let turn = 0;
+        let timer = 0;
+
+        const tell = (text, { retry = false, way = Boolean(mesa) } = {}) => {
+          say.textContent = text;
+          again.hidden = !retry;
+          plain.hidden = !way;
+          if (way) plain.href = "http://" + mesa + "/";
+          wait.hidden = false;
+        };
+
+        /** The plain address in the browser itself: what every phone had before there was an app. */
+        const leave = () => location.replace("http://" + mesa + "/");
+
+        /**
+         * Whether the browser lets a secure page reach the house network at all,
+         * and what the guest has answered. Null where there is no such thing -
+         * an iPhone, an old browser - and there the frame would only be refused.
+         */
+        const allowance = async () => {
+          for (const name of ["local-network", "local-network-access"]) {
+            try {
+              return await navigator.permissions.query({ name });
+            } catch {
+              // Not a name this browser knows.
+            }
+          }
+          return null;
+        };
+
+        async function enter() {
+          const mine = ++turn;
+          clearTimeout(timer);
+          inside = false;
+          frame?.remove();
+          frame = null;
+          bar.hidden = true;
+          if (!mesa) return tell("Escanea el código de la tele.");
+          tell("Buscando la mesa…");
+          const leaveTo = await allowance();
+          if (mine !== turn) return;
+          if (!leaveTo || leaveTo.state === "denied") return leave();
+          knock(leaveTo, mine);
+        }
+
+        /**
+         * One request to the computer before anything is framed: it is what makes
+         * Chrome ask its question, and its answer tells a shut door (wait, and
+         * try again) from a no (the plain address) without guessing from a frame.
+         */
+        async function knock(allowed, mine, quiet = false) {
+          if (mine !== turn) return;
+          const asking = allowed.state === "prompt";
+          // A try after one that failed keeps what was said: the line must not blink while the door is shut.
+          if (!quiet) tell(asking ? "Pulsa «Permitir» para entrar." : "Buscando la mesa…");
+          const from = performance.now();
+          const stop = new AbortController();
+          // Only once allowed: until then the wait is the guest reading the question.
+          const clock = () => setTimeout(() => stop.abort(), KNOCK_MS);
+          let limit = asking ? 0 : clock();
+          allowed.onchange = () => {
+            if (mine !== turn || inside) return;
+            if (allowed.state === "denied") leave();
+            else if (allowed.state === "granted" && !limit) limit = clock();
+          };
+          const there = await fetch("http://" + mesa + "/manifest.webmanifest", {
+            mode: "no-cors",
+            cache: "no-store",
+            signal: stop.signal,
+            targetAddressSpace: "local"
+          }).then(
+            () => true,
+            () => false
+          );
+          clearTimeout(limit);
+          if (mine !== turn) return;
+          if (there) return mount(allowed, mine);
+          if (allowed.state === "denied") return leave();
+          if (allowed.state === "prompt") {
+            // Refused before a question could be read: a browser that knows the permission's name and never asks (Firefox).
+            if (performance.now() - from < ASKED_MS) return leave();
+            // The question put away without an answer: asked again only under their finger.
+            return tell("Hace falta ese permiso para entrar.", { retry: true });
+          }
+          // Allowed and nobody home: the door is shut, or the computer has another address tonight.
+          tell("No encuentro la mesa. Escanea el código de la tele.");
+          timer = setTimeout(() => knock(allowed, mine, true), AGAIN_MS);
+        }
+
+        function mount(allowed, mine) {
+          frame?.remove();
+          frame = document.createElement("iframe");
+          frame.allow = "fullscreen; autoplay";
+          frame.referrerPolicy = "no-referrer";
+          // «#app»: the page inside is told it is already in full screen, and offers no switch for it.
+          frame.src = "http://" + mesa + "/" + (installed ? "#app" : "");
+          document.body.append(frame);
+          // Something answered at that address and the war room's page did not come up: no campaign open yet.
+          timer = setTimeout(() => {
+            if (mine !== turn || inside) return;
+            tell("La mesa aún no está abierta.");
+            timer = setTimeout(() => knock(allowed, mine, true), AGAIN_MS);
+          }, UP_MS);
+        }
+
+        addEventListener("message", (e) => {
+          if (!frame || e.source !== frame.contentWindow || e.origin !== "http://" + mesa) return;
+          if (!e.data || e.data.sala !== "dentro") return;
+          inside = true;
+          clearTimeout(timer);
+          wait.hidden = true;
+          offer();
+        });
+
+        again.addEventListener("click", () => void enter());
+
+        // The QR scanned again in the browser, with tonight's address: the app, open beside it, follows.
+        addEventListener("storage", (e) => {
+          if (e.key !== KEY || !e.newValue || !HOME.test(e.newValue) || e.newValue === mesa) return;
+          mesa = e.newValue;
+          void enter();
+        });
+        addEventListener("hashchange", () => {
+          const said = linked();
+          if (!said || said === mesa) return;
+          mesa = said;
+          try {
+            localStorage.setItem(KEY, mesa);
+          } catch {
+            // As above.
+          }
+          void enter();
+        });
+        // Taken out of a pocket while still looking: now, not at the end of a timer the phone slowed down.
+        document.addEventListener("visibilitychange", () => {
+          if (!document.hidden && mesa && !inside && again.hidden) void enter();
+        });
+
+        // ------------------------------------------------------------ installing
+
+        /** Chrome's offer to install, kept for the button: it may only be made under a finger. */
+        let invite = null;
+        let passed = false;
+        const offer = () => {
+          bar.hidden = installed || passed || !inside || !invite;
+        };
+        addEventListener("beforeinstallprompt", (e) => {
+          e.preventDefault();
+          invite = e;
+          offer();
+        });
+        $("install").addEventListener("click", async () => {
+          if (!invite) return;
+          const asked = invite;
+          invite = null;
+          await asked.prompt();
+          const { outcome } = await asked.userChoice;
+          if (outcome !== "accepted") passed = true;
+          offer();
+        });
+        $("later").addEventListener("click", () => {
+          passed = true;
+          offer();
+        });
+        addEventListener("appinstalled", () => {
+          invite = null;
+          $("install").hidden = true;
+          $("barsay").textContent = "Instalada. Ábrela desde su icono.";
+          bar.hidden = false;
+        });
+
+        // The page kept on the phone, so the icon opens with no internet at the table.
+        if ("serviceWorker" in navigator) void navigator.serviceWorker.register("sw.js").catch(() => undefined);
+
+        void enter();
+      })();
+    </script>
+  </body>
+</html>
